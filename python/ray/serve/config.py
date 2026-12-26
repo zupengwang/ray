@@ -161,6 +161,9 @@ class AutoscalingContext:
         self.capacity_adjusted_min_replicas = capacity_adjusted_min_replicas  #: Minimum replicas adjusted for cluster capacity.
         self.capacity_adjusted_max_replicas = capacity_adjusted_max_replicas  #: Maximum replicas adjusted for cluster capacity.
 
+        # Keep the raw policy result on this tick's context, out of user state.
+        self._desired_num_replicas: Optional[float] = None
+
         # Policy state
         self.policy_state = (
             policy_state  #: Persistent state dictionary for the autoscaling policy.

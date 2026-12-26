@@ -332,8 +332,8 @@ class DeploymentAutoscalingState:
         self.autoscaling_decision_gauge = metrics.Gauge(
             "serve_autoscaling_desired_replicas",
             description=(
-                "The raw autoscaling decision (number of replicas) from the autoscaling "
-                "policy before applying min/max bounds."
+                "The number of replicas requested by the autoscaling policy before "
+                "applying scaling factors, delays, and min/max bounds."
             ),
             tag_keys=("deployment", "application"),
         )
@@ -650,16 +650,20 @@ class DeploymentAutoscalingState:
 
     def record_autoscaling_metrics(
         self,
-        decision_num_replicas: int,
+        decision_num_replicas: float,
         total_num_requests: float,
         policy_execution_time_ms: float,
         policy_scope: str,
+        desired_num_replicas: Optional[float] = None,
     ):
         tags = {
             "deployment": self._deployment_id.name,
             "application": self._deployment_id.app_name,
         }
-        self.autoscaling_decision_gauge.set(decision_num_replicas, tags=tags)
+        # The cold-start fast path can bypass the policy entirely.
+        if desired_num_replicas is None:
+            desired_num_replicas = decision_num_replicas
+        self.autoscaling_decision_gauge.set(float(desired_num_replicas), tags=tags)
         self.autoscaling_total_requests_gauge.set(total_num_requests, tags=tags)
         # Stash the decision's value for the scale up/down log to reuse.
         self._last_decision_total_num_requests = total_num_requests
@@ -698,6 +702,7 @@ class DeploymentAutoscalingState:
             autoscaling_context.total_num_requests,
             policy_execution_time_ms,
             "deployment",
+            desired_num_replicas=autoscaling_context._desired_num_replicas,
         )
 
         if _skip_bound_check:
@@ -1218,11 +1223,13 @@ class ApplicationAutoscalingState:
                 deployment_autoscaling_state = self._deployment_autoscaling_states[
                     deployment_id
                 ]
+                ctx = autoscaling_contexts[deployment_id]
                 deployment_autoscaling_state.record_autoscaling_metrics(
-                    num_replicas,  # type: ignore[arg-type]
-                    autoscaling_contexts[deployment_id].total_num_requests,
+                    num_replicas,
+                    ctx.total_num_requests,
                     policy_execution_time_ms,
                     "application",
+                    desired_num_replicas=ctx._desired_num_replicas,
                 )
                 results[deployment_id] = (
                     self._deployment_autoscaling_states[deployment_id].apply_bounds(

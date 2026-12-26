@@ -250,6 +250,7 @@ def _apply_autoscaling_config(
             return cold_start_replicas, ctx.policy_state
         policy_state = ctx.policy_state.copy()
         desired_num_replicas, updated_custom_policy_state = policy_func(ctx)
+        ctx._desired_num_replicas = desired_num_replicas
         final_num_replicas, final_state = _apply_default_params_and_merge_state(
             policy_state, updated_custom_policy_state, desired_num_replicas, ctx
         )
@@ -304,6 +305,9 @@ def _apply_app_level_autoscaling_config(
                     custom_policy_state_per_deployment,
                 )
                 continue
+
+            desired_num_replicas = desired_num_replicas_dict[dep_id]
+            ctx._desired_num_replicas = desired_num_replicas
             # Cold start fast path: 0 replicas bypasses delay logic for immediate scale-up
             cold_start_replicas = _get_cold_start_scale_up_replicas(ctx)
             if cold_start_replicas is not None:
@@ -317,7 +321,7 @@ def _apply_app_level_autoscaling_config(
             final_num_replicas, final_dep_state = _apply_default_params_and_merge_state(
                 state_per_deployment[dep_id],
                 custom_policy_state_per_deployment,
-                desired_num_replicas_dict[dep_id],
+                desired_num_replicas,
                 ctx,
             )
             final_decisions[dep_id] = final_num_replicas

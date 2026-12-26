@@ -4,7 +4,10 @@ from unittest.mock import MagicMock, patch
 
 import pytest
 
-from ray.serve._private.autoscaling_state import DeploymentAutoscalingState
+from ray.serve._private.autoscaling_state import (
+    ApplicationAutoscalingState,
+    DeploymentAutoscalingState,
+)
 from ray.serve._private.common import (
     DeploymentID,
     ReplicaID,
@@ -1420,6 +1423,17 @@ class TestGangSchedulingAutoscalingPolicy:
         state.register(info, curr_target_num_replicas=1)
         assert not isinstance(state._policy, GangSchedulingAutoscalingPolicy)
 
+    def test_desired_replicas_for_last_gang(self):
+        """The last gang stays until the delay expires, even with zero demand."""
+        state = self._create_state(
+            gang_size=2, min_replicas=0, max_replicas=8, running=2
+        )
+        state.autoscaling_decision_gauge = MagicMock()
+        assert state.get_decision_num_replicas(2) == 2
+        state.autoscaling_decision_gauge.set.assert_called_once_with(
+            0, tags={"deployment": "test", "application": "app"}
+        )
+
     def test_integration_scale_up_respects_max(self):
         """Gang alignment rounds up, but apply_bounds clips to max."""
         state = self._create_state(
@@ -1582,6 +1596,93 @@ class TestAppLevelPolicyStateIsolation:
         assert final_state[d2][SERVE_AUTOSCALING_DECISION_TIMESTAMP_KEY] == fake_now
         # user state remains intact
         assert final_state[d2]["counter"] == 5
+
+
+@pytest.mark.parametrize(
+    "requests, desired, bound",
+    [(16, 8, 5), (2, 1, 2), (0, 0, 2)],
+)
+def test_desired_replicas_during_scaling_delays(requests, desired, bound):
+    """Sustained demand stays visible across delay resets at either bound."""
+    dep_id = DeploymentID("D", "app")
+    state = DeploymentAutoscalingState(dep_id)
+    info = MagicMock()
+    info.deployment_config.autoscaling_config = AutoscalingConfig(
+        min_replicas=2,
+        max_replicas=5,
+        target_ongoing_requests=2,
+        upscale_delay_s=2,
+        downscale_delay_s=2,
+    )
+    info.deployment_config.gang_scheduling_config = None
+    info.target_capacity = None
+    target = state.register(info, curr_target_num_replicas=4)
+    state.get_total_num_requests = MagicMock(return_value=requests)
+    state.autoscaling_decision_gauge = MagicMock()
+
+    # Reach the bound after two seconds, then wait through another delay.
+    with patch("ray.serve.autoscaling_policy.time") as clock:
+        for tick in range(7):
+            clock.time.return_value = 1000 + tick
+            state.update_running_replica_ids(
+                [ReplicaID(str(i), dep_id) for i in range(target)]
+            )
+            target = state.get_decision_num_replicas(target)
+            assert target == (4 if tick < 2 else bound)
+
+    samples = [
+        call.args[0] for call in state.autoscaling_decision_gauge.set.call_args_list
+    ]
+    assert samples == [desired] * 7
+
+
+@pytest.mark.parametrize("app_level", [False, True])
+def test_desired_replicas_for_custom_policy(app_level):
+    """Report each raw policy result without adding metrics to custom state."""
+    app = ApplicationAutoscalingState("app")
+    dep_id = DeploymentID("D", "app")
+    info = MagicMock()
+    info.deployment_config.autoscaling_config = AutoscalingConfig(
+        min_replicas=1, max_replicas=10, upscaling_factor=0.5, upscale_delay_s=2
+    )
+    info.deployment_config.gang_scheduling_config = None
+    info.target_capacity = None
+    app.register_deployment(dep_id, info, curr_target_num_replicas=2)
+    app.update_running_replica_ids(
+        dep_id, [ReplicaID(str(i), dep_id) for i in range(2)]
+    )
+    state = app._deployment_autoscaling_states[dep_id]
+    state.autoscaling_decision_gauge = MagicMock()
+
+    def policy(ctx):
+        calls = ctx.policy_state.get("calls", 0)
+        return 6.5 + calls, {"calls": calls + 1}
+
+    def app_policy(contexts):
+        desired, updated = policy(contexts[dep_id])
+        return {dep_id: desired}, {dep_id: updated}
+
+    if app_level:
+        app._policy = _apply_app_level_autoscaling_config(app_policy)
+    else:
+        state._policy = _apply_autoscaling_config(policy)
+
+    with patch("ray.serve.autoscaling_policy.time") as clock:
+        clock.time.return_value = 1000
+        assert app.get_decision_num_replicas({dep_id: 2}) == {dep_id: 2}
+        clock.time.return_value = 1002
+        assert app.get_decision_num_replicas({dep_id: 2}) == {dep_id: 5}
+
+    policy_state = app._policy_state[dep_id] if app_level else state._policy_state
+    assert policy_state == {
+        "calls": 2,
+        SERVE_AUTOSCALING_DECISION_COUNTERS_KEY: 0,
+        SERVE_AUTOSCALING_DECISION_TIMESTAMP_KEY: None,
+    }
+    samples = [
+        call.args[0] for call in state.autoscaling_decision_gauge.set.call_args_list
+    ]
+    assert samples == [6.5, 7.5]
 
 
 def test_last_decision_total_num_requests_reuses_decision_value():

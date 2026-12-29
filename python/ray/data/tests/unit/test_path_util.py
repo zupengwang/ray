@@ -9,6 +9,7 @@ from pyarrow.fs import FSSpecHandler, PyFileSystem
 
 from ray.data._internal.util import RetryingPyFileSystem
 from ray.data.datasource.path_util import (
+    _get_fsspec_http_filesystem,
     _has_file_extension,
     _is_filesystem_compatible_with_scheme,
     _is_http_filesystem,
@@ -56,6 +57,82 @@ def test_resolve_http_paths(filesystem):
     assert isinstance(resolve_filesystem, pyarrow.fs.PyFileSystem)
     assert isinstance(resolve_filesystem.handler, pyarrow.fs.FSSpecHandler)
     assert isinstance(resolve_filesystem.handler.fs, HTTPFileSystem)
+
+
+@pytest.mark.parametrize(
+    "missing, package",
+    [
+        pytest.param("fsspec", "fsspec", id="fsspec"),
+        pytest.param("fsspec.implementations.http", "fsspec", id="fsspec_submodule"),
+        pytest.param("aiohttp", "aiohttp", id="aiohttp"),
+    ],
+)
+def test_get_fsspec_http_filesystem_missing_module(monkeypatch, missing, package):
+    import sys
+
+    # Re-run the HTTP module's imports even though this file imports it above.
+    monkeypatch.delitem(sys.modules, "fsspec.implementations.http")
+    monkeypatch.setitem(sys.modules, missing, None)
+
+    message = rf"^Please install {package} to read files from HTTP\.$"
+    with pytest.raises(ImportError, match=message) as exc_info:
+        _get_fsspec_http_filesystem()
+
+    cause = exc_info.value.__cause__
+    assert isinstance(cause, ModuleNotFoundError)
+    assert cause.name == missing
+
+
+@pytest.mark.parametrize(
+    "error, cause, match",
+    [
+        pytest.param(
+            ModuleNotFoundError(name="yarl"), None, "Please install yarl", id="yarl"
+        ),
+        pytest.param(
+            ModuleNotFoundError("unknown dependency"),
+            None,
+            "Failed to import HTTPFileSystem: unknown dependency",
+            id="unnamed",
+        ),
+        pytest.param(
+            ImportError("aiohttp is required"),
+            None,
+            "Failed to import HTTPFileSystem: aiohttp is required",
+            id="import_error",
+        ),
+        pytest.param(
+            ImportError("HTTP backend unavailable"),
+            ModuleNotFoundError(name="aiohttp"),
+            "aiohttp",
+            id="wrapped_dependency",
+        ),
+    ],
+)
+def test_get_fsspec_http_filesystem_import_error(monkeypatch, error, cause, match):
+    import builtins
+
+    original_import = builtins.__import__
+
+    def fail_http_import(name, *args, **kwargs):
+        if name == "fsspec.implementations.http":
+            raise error from cause
+        return original_import(name, *args, **kwargs)
+
+    monkeypatch.setattr(builtins, "__import__", fail_http_import)
+    with pytest.raises(ImportError, match=match) as exc_info:
+        _get_fsspec_http_filesystem()
+
+    assert exc_info.value.__cause__ is error
+    assert error.__cause__ is cause
+
+
+def test_get_fsspec_http_filesystem():
+    filesystem = _get_fsspec_http_filesystem()
+
+    assert isinstance(filesystem, PyFileSystem)
+    assert isinstance(filesystem.handler, FSSpecHandler)
+    assert isinstance(filesystem.handler.fs, HTTPFileSystem)
 
 
 @pytest.fixture(params=["module_not_found", "cannot_import_name"])

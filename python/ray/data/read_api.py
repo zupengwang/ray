@@ -1966,10 +1966,16 @@ def read_parquet(
         ray_remote_args: Additional options passed to :func:`ray.remote` for each read
             task. This argument is deprecated and will be removed in Ray 2.64. Use the
             named remote parameters instead.
-        **arrow_parquet_args: Other parquet read options to pass to PyArrow. For the full
-            set of arguments, see the `PyArrow API <https://arrow.apache.org/docs/\
-                python/generated/pyarrow.dataset.Scanner.html\
-                    #pyarrow.dataset.Scanner.from_fragment>`_
+        **arrow_parquet_args: With DataSource V2, pass PyArrow
+            :class:`~pyarrow.dataset.ParquetFileFormat` options such as
+            ``coerce_int96_timestamp_unit="us"`` or ``page_checksum_verification=True``
+            directly. Individual scan options override fields of
+            ``fragment_scan_options``. The deprecated ``dataset_kwargs`` accepts
+            the same options. Specifying an option twice or passing an unknown
+            option raises ``TypeError``. Ray logs a warning and ignores
+            ``batch_size``, ``batch_readahead``, ``fragment_readahead``, ``use_threads``,
+            ``cache_metadata``, and ``memory_pool``. With V1, extra arguments
+            are passed to :meth:`pyarrow.dataset.Scanner.from_fragment`.
 
     Returns:
         :class:`~ray.data.Dataset` producing records read from the specified parquet
@@ -2080,13 +2086,7 @@ def read_parquet(
         # ``ReadFiles.block_udf`` covers both features.
         parquet_format_kwargs: dict = {}
         if dataset_kwargs:
-            # V1 spread ``dataset_kwargs`` into ``pq.ParquetDataset(...)``;
-            # V2 reads via ``pds.dataset`` per worker, so route the same
-            # options through ``pds.ParquetFileFormat`` in
-            # ``ParquetFileReader``. ``partitioning`` is set by Ray. Row
-            # predicates belong in Ray (``Dataset.filter``): PyArrow's
-            # ``pq.ParquetDataset`` uses ``filters``; ``pds.Scanner`` uses
-            # ``filter`` — neither is accepted via ``dataset_kwargs``.
+            # Ray handles partitioning and filtering outside the PyArrow format.
             warnings.warn(
                 "`dataset_kwargs` on `read_parquet` is deprecated. Pass "
                 "PyArrow Parquet options as top-level keyword arguments "
@@ -2107,12 +2107,6 @@ def read_parquet(
                     "or 'filter' (pyarrow.dataset.Scanner) isn't supported in "
                     "'dataset_kwargs'. Use `.filter(expr=...)` on the returned "
                     "dataset instead."
-                )
-            # ``pq.ParquetDataset(read_dictionary=[...])`` maps to
-            # ``pds.ParquetFileFormat(dictionary_columns=[...])``.
-            if "read_dictionary" in parquet_format_kwargs:
-                parquet_format_kwargs["dictionary_columns"] = parquet_format_kwargs.pop(
-                    "read_dictionary"
                 )
         select_columns_after_read: Optional[List[str]] = None
         if columns is not None:

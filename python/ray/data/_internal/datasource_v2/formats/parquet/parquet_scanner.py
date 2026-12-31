@@ -73,8 +73,7 @@ class ParquetScanner(ArrowFileScanner, SupportsMinMaxPushdown):
     synthesized_columns: Tuple[SynthesizedColumn, ...] = ()
     # Extra kwargs forwarded to ``pds.ParquetFileFormat(**kwargs)`` inside
     # the per-task ``ParquetFileReader`` (e.g. ``coerce_int96_timestamp_unit``,
-    # ``pre_buffer``, ``dictionary_columns``). Carries the deprecated
-    # ``dataset_kwargs`` payload from ``read_parquet`` to the worker.
+    # ``pre_buffer``, ``dictionary_columns``). These match schema inference.
     parquet_format_kwargs: Dict[str, Any] = field(default_factory=dict)
     # Columns whose min and max the reader may answer from row group statistics.
     min_max_columns: Tuple[str, ...] = ()

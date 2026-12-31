@@ -356,8 +356,7 @@ class ParquetFileReader(FileReader, SupportsMetadata):
             parquet_format_kwargs: Extra kwargs spread into
                 :class:`pyarrow.dataset.ParquetFileFormat` (e.g.
                 ``coerce_int96_timestamp_unit``, ``pre_buffer``,
-                ``dictionary_columns``). Used to forward the deprecated
-                ``dataset_kwargs`` arg on the V2 path.
+                ``dictionary_columns``), shared with schema inference.
             min_max_columns: Columns that only a ``min()`` or ``max()`` reads.
                 Row groups whose statistics give them are answered with rows
                 built from those statistics instead of being read; under a
@@ -408,7 +407,45 @@ class ParquetFileReader(FileReader, SupportsMetadata):
         kwargs = read_format_kwargs(
             kwargs=self._parquet_format_kwargs, pinned_schema=self._file_dataset_schema
         )
+        # Set Ray's buffering defaults on the format. Passing a separate
+        # fragment_scan_options to the scanner would replace all user options.
+        if "default_fragment_scan_options" not in kwargs:
+            kwargs.setdefault("use_buffered_stream", True)
+            kwargs.setdefault("buffer_size", _PARQUET_FRAGMENT_BUFFER_SIZE)
         return pds.ParquetFileFormat(**kwargs)
+
+    @cached_property
+    def _parquet_file_kwargs(self) -> Dict[str, Any]:
+        """Translate options for the row-level fallback, which bypasses the scanner."""
+        options = self._parquet_format_kwargs
+        if not options:
+            return {}
+
+        file_format = self._make_format()
+        read = file_format.read_options
+        kwargs: Dict[str, Any] = {
+            "coerce_int96_timestamp_unit": read.coerce_int96_timestamp_unit,
+            "read_dictionary": list(read.dictionary_columns),
+            "binary_type": read.binary_type,
+            "list_type": read.list_type,
+        }
+        # Keep ParquetFile's own defaults unless the caller set a scan option.
+        # In particular, the scanner's 8 MiB stream buffer doesn't apply here.
+        scan = file_format.default_fragment_scan_options
+        grouped = "default_fragment_scan_options" in options
+        for name in (
+            "page_checksum_verification",
+            "arrow_extensions_enabled",
+            "thrift_string_size_limit",
+            "thrift_container_size_limit",
+            "decryption_properties",
+            "pre_buffer",
+        ):
+            if grouped or name in options:
+                kwargs[name] = getattr(scan, name)
+        if grouped or "buffer_size" in options or "use_buffered_stream" in options:
+            kwargs["buffer_size"] = scan.buffer_size if scan.use_buffered_stream else 0
+        return kwargs
 
     @override
     def _resolve_batch_size(self, dataset: pds.Dataset, manifest: FileManifest) -> int:
@@ -809,9 +846,7 @@ class ParquetFileReader(FileReader, SupportsMetadata):
         pf = pq.ParquetFile(
             fragment.path,
             filesystem=fragment.filesystem,  # pyrefly: ignore[unexpected-keyword]
-            coerce_int96_timestamp_unit=self._parquet_format_kwargs.get(
-                "coerce_int96_timestamp_unit"
-            ),
+            **self._parquet_file_kwargs,
         )
 
         # Scope the safe batch-size calculation to the columns actually being
@@ -935,34 +970,7 @@ class ParquetFileReader(FileReader, SupportsMetadata):
 
     @override
     def _arrow_scanner_kwargs(self) -> dict:
-        # ``pre_buffer`` is left at pyarrow's default (``True``). With
-        # ``pre_buffer=True`` pyarrow plans a single coalesced range
-        # request covering all needed column chunks for a fragment and
-        # issues it in one I/O burst, then decodes from memory. With
-        # ``pre_buffer=False`` pyarrow opens a per-column buffered
-        # stream and fetches lazily — fine on narrow schemas (few large
-        # columns) but catastrophic on wide schemas (thousands of small
-        # columns become thousands of range requests). V1
-        # ``ParquetDatasource`` also relies on the default. The
-        # cross-fragment memory accumulation that originally motivated
-        # disabling ``pre_buffer`` (apache/arrow#39808) is already
-        # addressed by V2's per-fragment scanners.
-        #
-        # ``buffer_size`` controls the per-stream read-ahead buffer
-        # pyarrow issues against the filesystem when ``use_buffered_stream``
-        # is on. The default is small (8 KiB), which produces many tiny
-        # range requests on S3. 8 MiB amortizes S3 latency across
-        # meaningful bytes per round-trip. Tunable via env var for
-        # workloads that need a different point on the latency/memory-
-        # peak curve.
-        kwargs: dict = {
-            "fragment_scan_options": pds.ParquetFragmentScanOptions(
-                use_buffered_stream=True,
-                buffer_size=_PARQUET_FRAGMENT_BUFFER_SIZE,
-            ),
-            "fragment_readahead": 1,
-        }
-        return kwargs
+        return {"fragment_readahead": 1}
 
     @override
     def read(self, input_split: FileManifest) -> Iterator[pa.Table]:
@@ -1034,7 +1042,7 @@ class ParquetFileReader(FileReader, SupportsMetadata):
         def _num_rows(path: str, file_size: Optional[int]) -> int:
             # A fragment, unlike ``pq.read_metadata``, takes the listing's
             # size, which spares the open a request for it (a HEAD on S3).
-            fragment = pds.ParquetFileFormat().make_fragment(
+            fragment = self._make_format().make_fragment(
                 path, filesystem=filesystem, file_size=file_size
             )
             # Getting the footer requires network calls, so it may fail with

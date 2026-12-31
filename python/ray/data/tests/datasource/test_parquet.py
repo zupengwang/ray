@@ -1,4 +1,6 @@
 import contextlib
+import copy
+import datetime
 import os
 import pathlib
 import pickle
@@ -1575,6 +1577,140 @@ def test_valid_shuffle_arg_does_not_raise_error(
     ray_start_regular_shared, shuffle, target_max_block_size_infinite_or_default
 ):
     ray.data.read_parquet("example://iris.parquet", shuffle=shuffle)
+
+
+@pytest.fixture
+def damaged_parquet(tmp_path):
+    path = tmp_path / "damaged.parquet"
+    pq.write_table(
+        pa.table({"x": range(1000, 2000), "nested": [{"a": 1}] * 1000}),
+        path,
+        compression="none",
+        use_dictionary=False,
+        write_page_checksum=True,
+    )
+    # Flip a bit in a plain int64 value, leaving the page header and footer intact.
+    data = bytearray(path.read_bytes())
+    data[data.index((1500).to_bytes(8, "little"))] ^= 1
+    path.write_bytes(data)
+    return str(path)
+
+
+@pytest.mark.parametrize(
+    "options",
+    [
+        pytest.param(
+            {"dataset_kwargs": {"page_checksum_verification": True}}, id="dataset"
+        ),
+        pytest.param(
+            {
+                "fragment_scan_options": pds.ParquetFragmentScanOptions(
+                    page_checksum_verification=True
+                )
+            },
+            id="fragment",
+        ),
+    ],
+)
+def test_read_parquet_pyarrow_checksum(
+    ray_start_regular_shared, damaged_parquet, datasource_v2, options
+):
+    with pytest.raises(OSError, match="CRC checksum verification failed"):
+        ray.data.read_parquet(damaged_parquet, **copy.deepcopy(options)).sum("x")
+
+
+@pytest.mark.parametrize("datasource_v2", [True], indirect=True)
+def test_read_parquet_pyarrow_checksum_with_struct_alignment(
+    ray_start_regular_shared, damaged_parquet, datasource_v2
+):
+    # An extra struct field forces the ParquetFile.iter_batches fallback.
+    nested = pa.struct([("a", pa.int64()), ("b", pa.int64())])
+    scan = pds.ParquetFragmentScanOptions(pre_buffer=False)
+    with pytest.raises(OSError, match="CRC checksum verification failed"):
+        ray.data.read_parquet(
+            damaged_parquet,
+            schema=pa.schema([("x", pa.int64()), ("nested", nested)]),
+            dataset_kwargs={"fragment_scan_options": scan},
+            page_checksum_verification=True,
+        ).take_all()
+    assert not scan.page_checksum_verification
+
+
+@pytest.fixture
+def int96_parquet(tmp_path):
+    value = datetime.datetime(9999, 12, 31, microsecond=123456)
+    table = pa.table({"valid_to": pa.array([value], type=pa.timestamp("us"))})
+    path = tmp_path / "int96.parquet"
+    pq.write_table(table, path, use_deprecated_int96_timestamps=True)
+    return str(path), value
+
+
+def test_read_parquet_pyarrow_int96_dataset(
+    ray_start_regular_shared, int96_parquet, datasource_v2
+):
+    path, value = int96_parquet
+    ds = ray.data.read_parquet(
+        path, dataset_kwargs={"coerce_int96_timestamp_unit": "us"}
+    )
+    if datasource_v2:
+        assert ds.schema().base_schema.field("valid_to").type == pa.timestamp("us")
+    assert ds.take_all() == [{"valid_to": value}]
+
+
+@pytest.mark.parametrize("datasource_v2", [True], indirect=True)
+@pytest.mark.parametrize("merge_schema", [False, True], ids=["sample", "full"])
+def test_read_parquet_pyarrow_int96_schema(
+    ray_start_regular_shared, int96_parquet, datasource_v2, merge_schema
+):
+    path, value = int96_parquet
+    ds = ray.data.read_parquet(
+        path, coerce_int96_timestamp_unit="us", merge_schema=merge_schema
+    )
+    assert ds.schema().base_schema.field("valid_to").type == pa.timestamp("us")
+    assert ds.take_all() == [{"valid_to": value}]
+
+
+def test_read_parquet_pyarrow_unknown_option(
+    ray_start_regular_shared, tmp_path, datasource_v2
+):
+    pq.write_table(pa.table({"x": [1]}), tmp_path / "data.parquet")
+    with pytest.raises(TypeError, match="colums"):
+        ray.data.read_parquet(str(tmp_path), colums=["x"]).take_all()
+
+
+@pytest.mark.parametrize("datasource_v2", [True], indirect=True)
+@pytest.mark.parametrize(
+    "options, match",
+    [
+        pytest.param({"dataset_kwargs": {"colums": ["x"]}}, "colums", id="typo"),
+        pytest.param(
+            {
+                "page_checksum_verification": False,
+                "dataset_kwargs": {"page_checksum_verification": True},
+            },
+            "page_checksum_verification",
+            id="duplicate",
+        ),
+    ],
+)
+def test_read_parquet_pyarrow_validation(
+    ray_start_regular_shared, tmp_path, datasource_v2, options, match
+):
+    pq.write_table(pa.table({"x": [1]}), tmp_path / "data.parquet")
+    with pytest.raises(TypeError, match=match):
+        ray.data.read_parquet(
+            str(tmp_path), schema=pa.schema([("x", pa.int64())]), **options
+        )
+
+
+@pytest.mark.parametrize("datasource_v2", [True], indirect=True)
+def test_read_parquet_pyarrow_tuning(
+    ray_start_regular_shared, tmp_path, datasource_v2, propagate_logs, caplog
+):
+    pq.write_table(pa.table({"x": [1]}), tmp_path / "data.parquet")
+    ds = ray.data.read_parquet(str(tmp_path), batch_size=1)
+    assert "ignores" in caplog.text and "batch_size" in caplog.text
+    assert ds.take_all() == [{"x": 1}]
 
 
 def test_partitioning_in_dataset_kwargs_raises_error(

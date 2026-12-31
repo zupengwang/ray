@@ -143,10 +143,9 @@ def _read_schema_batch(
                 assert read_schema is not None
                 schema = read_schema(path, filesystem, size)
             else:
-                parquet_metadata = read_metadata(
+                schema, parquet_metadata = read_metadata(
                     path, filesystem, size, context=context
                 )
-                schema = parquet_metadata.schema.to_arrow_schema()
                 metadata = parquet_metadata.num_rows
             return schema, schema.serialize().to_pybytes(), metadata, parquet_metadata
         except (OSError, pa.ArrowInvalid, pa.ArrowTypeError) as error:
@@ -383,7 +382,10 @@ def infer_full_schema_with_metadata_from_files(
     supports_distributed_reads: bool,
     transform_schema: Optional[Callable[[pa.Schema], pa.Schema]] = None,
 ) -> Optional[FullSchemaInferenceResult]:
-    """Read schemas and a complete row count when worker planning succeeds."""
+    """Read schemas and a complete row count when worker planning succeeds.
+
+    ``read_metadata`` returns the configured Arrow schema and its file metadata.
+    """
     if not _metadata_cache_enabled():
         return None
     return _infer_full_schema_on_workers(

@@ -10,9 +10,11 @@ Constructed from `read_api.read_parquet` when
 from __future__ import annotations
 
 import logging
+from copy import copy
+from functools import partial
 from pathlib import Path
 from threading import Lock
-from typing import TYPE_CHECKING, Any, Dict, List, Literal, Optional, Union
+from typing import TYPE_CHECKING, Any, Dict, List, Literal, Optional, Tuple, Union
 
 import pyarrow as pa
 from typing_extensions import override
@@ -81,48 +83,122 @@ if TYPE_CHECKING:
 
 logger = logging.getLogger(__name__)
 
+_IGNORED_SCAN_OPTIONS = {
+    "batch_size",
+    "batch_readahead",
+    "fragment_readahead",
+    "use_threads",
+    "cache_metadata",
+    "memory_pool",
+}
 
-def _read_parquet_metadata(
+
+def _resolve_parquet_options(
+    arrow_parquet_args: Optional[dict], parquet_format_kwargs: Optional[dict]
+) -> dict:
+    """Validate both spellings on the driver, before listing or schema inference."""
+    import pyarrow.dataset as pds
+
+    aliases = {
+        "read_dictionary": "dictionary_columns",
+        "fragment_scan_options": "default_fragment_scan_options",
+    }
+    kwargs = {}
+    for source in (parquet_format_kwargs, arrow_parquet_args):
+        for name, value in (source or {}).items():
+            key = aliases.get(name, name)
+            if key in kwargs:
+                raise TypeError(f"`read_parquet` got multiple values for '{key}'")
+            kwargs[key] = value
+
+    ignored = _IGNORED_SCAN_OPTIONS.intersection(kwargs)
+    if ignored:
+        logger.warning(
+            "`read_parquet` ignores the PyArrow scan options %s: "
+            "DataSource V2 manages batching, readahead, threads and memory.",
+            sorted(ignored),
+        )
+        for name in ignored:
+            del kwargs[name]
+
+    # Arrow accepts both read and scan keywords, but rejects any scan keyword
+    # alongside a scan options object. Validate the keywords independently so
+    # typos fail even with an explicit schema or fragment_scan_options.
+    scan = kwargs.pop("default_fragment_scan_options", None)
+    if kwargs:
+        pds.ParquetFileFormat(**kwargs)
+    if scan is not None:
+        if isinstance(scan, dict):
+            scan = pds.ParquetFragmentScanOptions(**scan)
+        elif isinstance(scan, pds.ParquetFragmentScanOptions):
+            scan = copy(scan)
+        else:
+            raise TypeError(
+                "fragment_scan_options must be a ParquetFragmentScanOptions or dict"
+            )
+        for name in list(kwargs):
+            if hasattr(scan, name):
+                setattr(scan, name, kwargs.pop(name))
+        kwargs["default_fragment_scan_options"] = scan
+    return kwargs
+
+
+def _read_parquet_footer(
     path: str,
     filesystem: "FileSystem",
     size: Optional[int],
     *,
+    format_kwargs: Optional[dict] = None,
     context: Optional[DataContext] = None,
-) -> "pyarrow.parquet.FileMetaData":
+) -> Tuple[pa.Schema, "pyarrow.parquet.FileMetaData"]:
     import pyarrow.dataset as pds
-    import pyarrow.parquet as pq
+    from pyarrow.fs import LocalFileSystem
 
-    if filesystem is None:
-        return pq.read_metadata(path)
-    filesystem = filesystem_for_sized_opens(filesystem)
-    fragment = pds.ParquetFileFormat().make_fragment(
+    filesystem = filesystem_for_sized_opens(filesystem or LocalFileSystem())
+    fragment = pds.ParquetFileFormat(**(format_kwargs or {})).make_fragment(
         path, filesystem=filesystem, file_size=size
     )
     if context is None:
         context = DataContext.get_current()
-    return call_with_retry(
+    metadata = call_with_retry(
         lambda: fragment.metadata,
         description=f"read Parquet footer for {path}",
         match=context.retried_io_errors,
         max_attempts=context.io_retry_max_attempts,
     )
+    # The raw Parquet schema doesn't know about read options (notably INT96
+    # coercion). The fragment applies them using the same cached footer.
+    schema = (
+        fragment.physical_schema if format_kwargs else metadata.schema.to_arrow_schema()
+    )
+    return schema, metadata
 
 
 def _read_parquet_schema(
-    path: str, filesystem: "FileSystem", size: Optional[int]
+    path: str,
+    filesystem: "FileSystem",
+    size: Optional[int],
+    *,
+    format_kwargs: Optional[dict] = None,
 ) -> pa.Schema:
-    if filesystem is None:
-        import pyarrow.parquet as pq
-
-        return pq.read_schema(path)
-    return _read_parquet_metadata(path, filesystem, size).schema.to_arrow_schema()
+    schema, _ = _read_parquet_footer(
+        path, filesystem, size, format_kwargs=format_kwargs
+    )
+    return schema
 
 
 def _read_parquet_schema_metadata(
-    path: str, filesystem: "FileSystem", size: Optional[int]
+    path: str,
+    filesystem: "FileSystem",
+    size: Optional[int],
+    *,
+    format_kwargs: Optional[dict] = None,
 ) -> bytes:
     output = pa.BufferOutputStream()
-    _read_parquet_metadata(path, filesystem, size).write_metadata_file(output)
+    _, metadata = _read_parquet_footer(
+        path, filesystem, size, format_kwargs=format_kwargs
+    )
+    metadata.write_metadata_file(output)
     return output.getvalue().to_pybytes()
 
 
@@ -148,9 +224,11 @@ class ParquetDatasourceV2(FileDataSourceV2):
             raise ValueError. Non-default names must not match partition fields.
         include_row_hash: Whether to add deterministic row hashes.
         shuffle: File or row-group shuffle configuration.
-        arrow_parquet_args: Parquet arguments retained by the datasource.
+        arrow_parquet_args: PyArrow Parquet read and fragment scan options.
+            Individual options override fields of ``fragment_scan_options``.
         schema: Optional schema override for file columns.
-        parquet_format_kwargs: Options passed to the PyArrow Parquet format.
+        parquet_format_kwargs: Legacy PyArrow options from ``dataset_kwargs``.
+            Duplicate and unknown keywords raise ``TypeError``.
     """
 
     def __init__(
@@ -245,11 +323,9 @@ class ParquetDatasourceV2(FileDataSourceV2):
             synthesized_columns.append(RowHashColumn())
         self._synthesized_columns = tuple(synthesized_columns)
         self._shuffle = shuffle
-        self._arrow_parquet_args = arrow_parquet_args or {}
-        # ``pds.ParquetFileFormat`` kwargs forwarded from the deprecated
-        # ``read_parquet(dataset_kwargs=...)`` arg. Spread into the format
-        # built by ``ParquetFileReader._make_format``.
-        self._parquet_format_kwargs = parquet_format_kwargs or {}
+        self._parquet_format_kwargs = _resolve_parquet_options(
+            arrow_parquet_args, parquet_format_kwargs
+        )
         # User-supplied schema override. When set, ``infer_schema`` returns
         # it verbatim (plus partition/path augmentation) rather than reading
         # footers, and the scanner pins it on the pyarrow dataset so files
@@ -389,7 +465,12 @@ class ParquetDatasourceV2(FileDataSourceV2):
         else:
 
             def _read_schema(path: str):
-                return _read_parquet_schema(path, filesystem, file_sizes[path])
+                return _read_parquet_schema(
+                    path,
+                    filesystem,
+                    file_sizes[path],
+                    format_kwargs=self._parquet_format_kwargs,
+                )
 
             schema = infer_schema_from_files(
                 sample_paths,
@@ -414,10 +495,14 @@ class ParquetDatasourceV2(FileDataSourceV2):
             sample,
             self._filesystem,
             format_name="Parquet",
-            read_schema=_read_parquet_schema,
+            read_schema=partial(
+                _read_parquet_schema, format_kwargs=self._parquet_format_kwargs
+            ),
             ray_remote_args=ray_remote_args,
             supports_distributed_reads=self.supports_distributed_reads,
-            read_schema_metadata=_read_parquet_schema_metadata,
+            read_schema_metadata=partial(
+                _read_parquet_schema_metadata, format_kwargs=self._parquet_format_kwargs
+            ),
             transform_schema=self._without_synthesized_columns,
         )
         if schema is None:
@@ -437,7 +522,7 @@ class ParquetDatasourceV2(FileDataSourceV2):
         self, sample: FileManifest
     ) -> FullSchemaInferenceResult:
         """Read each driver-side footer once for schema and row count."""
-        paths = sample.paths.tolist()
+        paths: List[str] = sample.paths.tolist()
         sizes = dict(zip(paths, sample.known_file_sizes))
         context = DataContext.get_current()
         total_rows: Optional[int] = 0
@@ -445,8 +530,12 @@ class ParquetDatasourceV2(FileDataSourceV2):
 
         def read_schema(path: str) -> pa.Schema:
             nonlocal total_rows
-            metadata = _read_parquet_metadata(
-                path, self._filesystem, sizes[path], context=context
+            schema, metadata = _read_parquet_footer(
+                path,
+                self._filesystem,
+                sizes[path],
+                context=context,
+                format_kwargs=self._parquet_format_kwargs,
             )
             with lock:
                 if total_rows is not None:
@@ -455,7 +544,7 @@ class ParquetDatasourceV2(FileDataSourceV2):
                         if metadata.num_rows is not None
                         else None
                     )
-            return metadata.schema.to_arrow_schema()
+            return schema
 
         schema = infer_schema_from_files(
             paths,
@@ -480,7 +569,9 @@ class ParquetDatasourceV2(FileDataSourceV2):
             sample,
             self._filesystem,
             format_name="Parquet",
-            read_metadata=_read_parquet_metadata,
+            read_metadata=partial(
+                _read_parquet_footer, format_kwargs=self._parquet_format_kwargs
+            ),
             ray_remote_args=ray_remote_args,
             supports_distributed_reads=self.supports_distributed_reads,
             transform_schema=self._without_synthesized_columns,

@@ -495,10 +495,8 @@ class FooterReader:
         )
         # Reused across files; make_fragment is what lets us apply
         # split_by_row_group.
-        self.file_format = pds.ParquetFileFormat()
-        # The read's ``ParquetFileFormat`` kwargs; the estimator doesn't model
-        # some of their options.
         self.format_kwargs = dict(format_kwargs or {})
+        self.file_format = pds.ParquetFileFormat(**self.format_kwargs)
         # The dataset schema, and the names in it of the columns the read tasks
         # synthesize. They append its columns a file lacks.
         self.read_schema = read_schema
